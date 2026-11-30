@@ -9,10 +9,11 @@ umask 077
 mkdir -p "$STATE" || exit 1
 # Serialize boot, manual commands and WebUI changes. flock is released on exit.
 [ "${HDRFIX_LOCKED:-0}" = 1 ] || {
-  exec 9>"$STATE/control.lock" || exit 1
   if [ -x /data/adb/ksu/bin/busybox ]; then
-    /data/adb/ksu/bin/busybox flock -x 9 || exit 1
+    export HDRFIX_LOCKED=1
+    exec /data/adb/ksu/bin/busybox flock "$STATE/control.lock" /system/bin/sh "$0" "$@" || exit 1
   else
+    exec 9>"$STATE/control.lock" || exit 1
     flock -x 9 || exit 1
   fi
   export HDRFIX_LOCKED=1

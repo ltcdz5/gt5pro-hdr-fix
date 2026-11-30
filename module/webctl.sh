@@ -10,13 +10,16 @@ umask 077
 mkdir -p "$DIR" || exit 1
 case "$1" in
   json|apply|enable|saveuser|loaduser|reset)
-    exec 9>"$DIR/control.lock" || exit 1
-    if [ -x /data/adb/ksu/bin/busybox ]; then
-      /data/adb/ksu/bin/busybox flock -x 9 || exit 1
-    else
-      flock -x 9 || exit 1
+    if [ "${HDRFIX_LOCKED:-0}" != 1 ]; then
+      if [ -x /data/adb/ksu/bin/busybox ]; then
+        export HDRFIX_LOCKED=1
+        exec /data/adb/ksu/bin/busybox flock "$DIR/control.lock" /system/bin/sh "$0" "$@" || exit 1
+      else
+        exec 9>"$DIR/control.lock" || exit 1
+        flock -x 9 || exit 1
+      fi
+      export HDRFIX_LOCKED=1
     fi
-    export HDRFIX_LOCKED=1
     ;;
 esac
 same_lut() {

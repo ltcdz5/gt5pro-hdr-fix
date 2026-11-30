@@ -29,6 +29,7 @@ class RuntimeTest(unittest.TestCase):
         self.stock = self.root / 'my_product/vendor/etc/display_brightness_app_list.xml'
         for p in self.module.glob('*.sh'):
             text = p.read_text()
+            text = text.replace('/system/bin/sh', '/bin/sh')
             for prefix in ['/data/', '/proc/', '/sys/', '/my_product/']:
                 text = text.replace(prefix, f'{self.root}{prefix}')
             p.write_text(text)
@@ -86,6 +87,31 @@ class RuntimeTest(unittest.TestCase):
     def test_default_boot_does_not_start_debug_logger(self):
         self.assertEqual(self.run_script('post-fs-data.sh').returncode, 0)
         self.assertFalse((self.state / 'debug.pid').exists())
+
+    def test_webui_lock_uses_ksu_busybox_file_mode(self):
+        busybox = self.root / 'data/adb/ksu/bin/busybox'
+        busybox.parent.mkdir(parents=True)
+        busybox.write_text(
+            '#!/bin/sh\n'
+            '[ "$1" = flock ] || exit 2\n'
+            'shift\n'
+            'lock=$1\n'
+            'shift\n'
+            'test "$lock" = "$HDRFIX_TEST_LOCK" || exit 3\n'
+            'exec flock -w 2 "$lock" "$@"\n'
+        )
+        busybox.chmod(0o755)
+        lock = self.root / 'data/adb/hdrfix/control.lock'
+        os.environ['HDRFIX_TEST_LOCK'] = str(lock)
+        self.addCleanup(os.environ.pop, 'HDRFIX_TEST_LOCK', None)
+        result = self.run_script('webctl.sh', 'json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        json.loads(result.stdout)
+        result = self.run_script('hdr_lut.sh', 'status')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_script('webctl.sh', 'reset', 'cal')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.enable.read_text().strip(), '1')
 
     def test_debug_hdr_state_has_exactly_eight_hex_digits(self):
         debug = (self.module / 'debug.sh').read_text()

@@ -1,5 +1,11 @@
 # 更新日志
 
+## v2.4
+
+- 修复 KernelSU WebUI 读取状态时出现的文件锁错误。改用 KernelSU BusyBox 按路径加锁，WebUI 和启停脚本共用同一把锁。
+- 在 GT5 Pro 的 ColorOS 17（`RMX3888_17.0.0.120(CN01)`）和 6.1.157 内核上确认 WebUI 状态读取、横竖屏 LUT 命中与 HDR 亮度激发。
+- 纳入 v2.4-test 的指纹缓存、竖屏白点兼容规则和 LUT 预设修复。稳定版使用 `versionCode=45`，支持从 v2.4-test 更新。
+
 ## v2.4-test
 
 - 完整字节一致时复用 LUT 指纹，保留已知 SDR 优先放行、已知横竖屏优先匹配和竖屏白点兜底。
