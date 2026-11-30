@@ -64,7 +64,7 @@ static int enter(struct kretprobe_instance *instance, struct pt_regs *regs)
 	atomic_long_inc(&calls);
 	fp = fnv32(payload, GAMUT_SZ);
 	WRITE_ONCE(last_fp, fp);
-	switch (lut_kind(fp)) {
+	switch (lut_kind(fp, payload, READ_ONCE(land.buf) != NULL)) {
 	case LUT_LAND: table = &land; break;
 	case LUT_PORT: table = &port; break;
 	default: goto skip;

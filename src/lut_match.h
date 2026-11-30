@@ -5,6 +5,8 @@
 #define GAMUT_SZ 39536
 #define GAMUT_COL_OFFSET 204
 #define GAMUT_COL_END 39532
+#define GAMUT_WHITE_INDEX (17 * 17 * 17 - 1)
+#define GAMUT_WHITE_OFFSET (GAMUT_COL_OFFSET + (GAMUT_WHITE_INDEX / 4 + GAMUT_WHITE_INDEX % 4 * 1229) * 8)
 
 enum lut_kind { LUT_OTHER, LUT_LAND, LUT_PORT };
 
@@ -17,14 +19,25 @@ static inline unsigned int fnv32(const unsigned char *p, unsigned int len)
 	return hash;
 }
 
-static inline enum lut_kind lut_kind(unsigned int fp)
+static inline enum lut_kind lut_kind(unsigned int fp, const unsigned char *payload, int land_ready)
 {
+	const unsigned char *white = payload + GAMUT_WHITE_OFFSET;
+	unsigned int blue, red;
+
 	switch (fp) {
-	case 0xb9b4c7e9u: return LUT_LAND;
+	case 0x8777be4fu: return LUT_OTHER;
+	case 0xb9b4c7e9u:
+		if (land_ready)
+			return LUT_LAND;
+		break;
 	case 0x1333d2b9u:
 	case 0x5f8c2761u: return LUT_PORT;
-	default: return LUT_OTHER;
 	}
+
+	blue = white[0] | ((unsigned int)(white[1] & 0x0f) << 8);
+	red = white[4] | ((unsigned int)white[5] << 8) |
+	      ((unsigned int)white[6] << 16) | ((unsigned int)white[7] << 24);
+	return red && blue * 100ULL < red * 97ULL ? LUT_PORT : LUT_OTHER;
 }
 
 static inline int lut_mode17(const unsigned char *p)
