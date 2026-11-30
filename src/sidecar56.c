@@ -1,227 +1,264 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// sidecar56: 纯指纹白名单。只认两张已知 HDR 表，其余一律放行。
-#include <linux/module.h>
+#include <linux/atomic.h>
 #include <linux/kprobes.h>
-#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/proc_fs.h>
-#include <linux/uaccess.h>
 #include <linux/slab.h>
-#include <linux/moduleparam.h>
+#include <linux/spinlock.h>
+#include <linux/uaccess.h>
+#include <linux/vmalloc.h>
+#include "lut_match.h"
 
-#define GAMUT_SZ 39536
+#define MAX_ACTIVE 2
 
-/* SDR 指纹（实测稳定，永远放行） */
-#define SDR_FNV  0x8777be4fu
-/* 横屏 HDR 指纹 */
-#define LAND_FNV 0xb9b4c7e9u
-/* 竖屏 HDR 指纹（可能随会话变化，同时用白点兜底） */
-#define PORT_FNV1 0x1333d2b9u
-#define PORT_FNV2 0x5f8c2761u
+/* Verified prefix of the target ARM64 driver's sde_hw_cp_cfg. */
+struct cp_cfg_head { const u8 *payload; u32 len; };
 
-struct cp_cfg_head { void *payload; u32 len; };
-
-struct tbl {
+struct table {
 	u8 *buf;
-	int have;
-	unsigned long hits;
-	struct proc_dir_entry *pe;
+	struct proc_dir_entry *entry;
+	atomic_long_t hits;
 };
 
-static struct tbl land, port;
-static struct proc_dir_entry *stat_pe;
+struct table_file {
+	struct table *table;
+	u8 *staging;
+};
+
+struct call_data {
+	struct cp_cfg_head *cfg;
+	const u8 *original;
+	unsigned int slot;
+};
+
+static struct table land, port;
+static u8 *replacement[MAX_ACTIVE];
+static bool slot_busy[MAX_ACTIVE];
+static struct proc_dir_entry *stat_entry;
+static DEFINE_RAW_SPINLOCK(table_lock);
+static DEFINE_MUTEX(table_io_lock);
+static atomic_long_t calls, others;
+static u32 last_fp;
 static int enable = 1;
 module_param(enable, int, 0600);
 
-static unsigned long calls, others;
-static u32 last_fp;
-
-static u32 fnv32(const u8 *p, u32 n)
+static int enter(struct kretprobe_instance *instance, struct pt_regs *regs)
 {
-	u32 h = 2166136261u;
-	u32 i;
+	struct cp_cfg_head *cfg = (void *)regs->regs[1];
+	struct call_data *call = (void *)instance->data;
+	struct table *table;
+	const u8 *payload;
+	unsigned long flags;
+	u32 fp;
+	unsigned int slot;
 
-	for (i = 0; i < n; i++) {
-		h ^= p[i];
-		h *= 16777619u;
+	if (!READ_ONCE(enable) || !cfg || cfg->len != GAMUT_SZ)
+		return 1;
+	payload = cfg->payload;
+	if (!payload || !lut_mode17(payload))
+		return 1;
+	if (!READ_ONCE(land.buf) && !READ_ONCE(port.buf))
+		return 1;
+
+	atomic_long_inc(&calls);
+	fp = fnv32(payload, GAMUT_SZ);
+	WRITE_ONCE(last_fp, fp);
+	switch (lut_kind(fp)) {
+	case LUT_LAND: table = &land; break;
+	case LUT_PORT: table = &port; break;
+	default: goto skip;
 	}
-	return h;
+
+	/* Pin the return handler and its per-call buffer through the driver call. */
+	if (!try_module_get(THIS_MODULE))
+		goto skip;
+	raw_spin_lock_irqsave(&table_lock, flags);
+	for (slot = 0; slot < MAX_ACTIVE; slot++)
+		if (!slot_busy[slot])
+			break;
+	if (!table->buf || slot == MAX_ACTIVE) {
+		raw_spin_unlock_irqrestore(&table_lock, flags);
+		module_put(THIS_MODULE);
+		goto skip;
+	}
+	slot_busy[slot] = true;
+	memcpy(replacement[slot], table->buf, GAMUT_SZ);
+	raw_spin_unlock_irqrestore(&table_lock, flags);
+	call->cfg = cfg;
+	call->original = payload;
+	call->slot = slot;
+	cfg->payload = replacement[slot];
+	atomic_long_inc(&table->hits);
+	return 0;
+
+skip:
+	atomic_long_inc(&others);
+	return 1;
 }
 
-static int pre(struct kprobe *p, struct pt_regs *regs)
+static int leave(struct kretprobe_instance *instance, struct pt_regs *regs)
 {
-	struct cp_cfg_head *hw = (struct cp_cfg_head *)regs->regs[1];
-	u8 *d;
-	u32 fp;
+	struct call_data *call = (void *)instance->data;
 
-	if (!hw || !hw->payload || hw->len != GAMUT_SZ)
-		return 0;
+	unsigned long flags;
 
-	calls++;
-	if (!enable)
-		return 0;
-
-	d = (u8 *)hw->payload;
-	fp = fnv32(d, GAMUT_SZ);
-	last_fp = fp;
-
-	/* 1. SDR 指纹：最高优先级，永远放行 */
-	if (fp == SDR_FNV) {
-		others++;
-		return 0;
-	}
-
-	/* 2. 横屏 HDR：指纹白名单 */
-	if (land.have && fp == LAND_FNV) {
-		memcpy(d, land.buf, GAMUT_SZ);
-		land.hits++;
-		return 0;
-	}
-
-	/* 3. 竖屏 HDR：已知指纹，或白点蓝明显偏低（此时 SDR 已被排除） */
-	if (port.have) {
-		if (fp == PORT_FNV1 || fp == PORT_FNV2) {
-			memcpy(d, port.buf, GAMUT_SZ);
-			port.hits++;
-			return 0;
-		}
-		{
-			const u8 *p = d + 204 + (16*289 + 16*17 + 16)/4*8
-				    + ((16*289 + 16*17 + 16)%4)*1229*8;
-			u32 c0 = *(const u32 *)(p + 4);
-			u32 c1 = *(const u32 *)p & 0xFFF;
-
-			if (c0 && (unsigned long long)c1 * 100 <
-				  (unsigned long long)c0 * 97) {
-				memcpy(d, port.buf, GAMUT_SZ);
-				port.hits++;
-				return 0;
-			}
-		}
-	}
-
-	others++;
+	call->cfg->payload = call->original;
+	raw_spin_lock_irqsave(&table_lock, flags);
+	slot_busy[call->slot] = false;
+	raw_spin_unlock_irqrestore(&table_lock, flags);
+	module_put(THIS_MODULE);
 	return 0;
 }
 
-static ssize_t rd_tbl(struct file *f, char __user *ub, size_t n, loff_t *pos)
-{
-	struct tbl *t = pde_data(file_inode(f));
-	size_t left;
+static struct kretprobe probe = {
+	.kp.symbol_name = "reg_dmav2_setup_dspp_3d_gamutv43",
+	.entry_handler = enter,
+	.handler = leave,
+	.data_size = sizeof(struct call_data),
+	.maxactive = MAX_ACTIVE,
+};
 
-	if (!t || !t->have || *pos >= GAMUT_SZ)
-		return 0;
-	left = GAMUT_SZ - *pos;
-	if (n > left)
-		n = left;
-	if (copy_to_user(ub, t->buf + *pos, n))
-		return -EFAULT;
-	*pos += n;
-	return n;
+static int open_tbl(struct inode *inode, struct file *file)
+{
+	struct table_file *state;
+
+	state = kzalloc(sizeof(*state), GFP_KERNEL);
+	if (!state)
+		return -ENOMEM;
+	state->table = pde_data(inode);
+	file->private_data = state;
+	return nonseekable_open(inode, file);
 }
 
-static ssize_t wr_tbl(struct file *f, const char __user *ub, size_t n, loff_t *pos)
+static int close_tbl(struct inode *inode, struct file *file)
 {
-	struct tbl *t = pde_data(file_inode(f));
-	size_t left;
+	struct table_file *state = file->private_data;
 
-	if (!t || *pos >= GAMUT_SZ)
-		return 0;
-	left = GAMUT_SZ - *pos;
-	if (n > left)
-		n = left;
-	if (copy_from_user(t->buf + *pos, ub, n))
-		return -EFAULT;
-	*pos += n;
-	if (*pos >= GAMUT_SZ)
-		t->have = 1;
-	return n;
+	kvfree(state->staging);
+	kfree(state);
+	return 0;
 }
 
-static ssize_t rd_stat(struct file *f, char __user *ub, size_t n, loff_t *pos)
+static ssize_t rd_tbl(struct file *file, char __user *buf, size_t len, loff_t *pos)
 {
-	char buf[128];
-	int len;
+	struct table_file *state = file->private_data;
+	ssize_t rc = 0;
 
-	if (*pos)
+	mutex_lock(&table_io_lock);
+	if (state->table->buf)
+		rc = simple_read_from_buffer(buf, len, pos, state->table->buf, GAMUT_SZ);
+	mutex_unlock(&table_io_lock);
+	return rc;
+}
+
+static ssize_t wr_tbl(struct file *file, const char __user *buf, size_t len, loff_t *pos)
+{
+	struct table_file *state = file->private_data;
+	unsigned long flags;
+	u8 *old;
+	ssize_t rc;
+
+	if (!len)
 		return 0;
-	len = snprintf(buf, sizeof(buf),
-		"calls=%lu land=%lu port=%lu other=%lu fp=%#010x en=%d\n",
-		calls, land.hits, port.hits, others, last_fp, enable);
-	if (n < len)
-		len = n;
-	if (copy_to_user(ub, buf, len))
-		return -EFAULT;
+	mutex_lock(&table_io_lock);
+	if (*pos < 0 || *pos >= GAMUT_SZ || len > GAMUT_SZ - *pos) {
+		rc = -EINVAL;
+		goto out;
+	}
+	if (!state->staging) {
+		if (*pos) {
+			rc = -EINVAL;
+			goto out;
+		}
+		state->staging = kvmalloc(GAMUT_SZ, GFP_KERNEL);
+		if (!state->staging) {
+			rc = -ENOMEM;
+			goto out;
+		}
+	}
+	if (copy_from_user(state->staging + *pos, buf, len)) {
+		rc = -EFAULT;
+		goto out;
+	}
+	if (*pos + len == GAMUT_SZ) {
+		if (!lut_valid(state->staging)) {
+			rc = -EINVAL;
+			goto out;
+		}
+		raw_spin_lock_irqsave(&table_lock, flags);
+		old = state->table->buf;
+		WRITE_ONCE(state->table->buf, state->staging);
+		state->staging = NULL;
+		raw_spin_unlock_irqrestore(&table_lock, flags);
+		kvfree(old);
+	}
 	*pos += len;
-	return len;
+	rc = len;
+out:
+	mutex_unlock(&table_io_lock);
+	return rc;
 }
 
-static const struct proc_ops pops_tbl = {
-	.proc_read = rd_tbl,
-	.proc_write = wr_tbl,
-};
-static const struct proc_ops pops_stat = {
-	.proc_read = rd_stat,
-};
+static ssize_t rd_stat(struct file *file, char __user *buf, size_t len, loff_t *pos)
+{
+	char stats[192];
+	int size = scnprintf(stats, sizeof(stats),
+		"calls=%ld land=%ld port=%ld other=%ld fp=%#010x en=%d missed=%d\n",
+		atomic_long_read(&calls), atomic_long_read(&land.hits),
+		atomic_long_read(&port.hits), atomic_long_read(&others),
+		READ_ONCE(last_fp), READ_ONCE(enable), READ_ONCE(probe.nmissed));
 
-static struct kprobe kp = {
-	.symbol_name = "reg_dmav2_setup_dspp_3d_gamutv43",
-	.pre_handler = pre,
+	return simple_read_from_buffer(buf, len, pos, stats, size);
+}
+
+static const struct proc_ops table_ops = {
+	.proc_open = open_tbl, .proc_release = close_tbl,
+	.proc_read = rd_tbl, .proc_write = wr_tbl, .proc_lseek = noop_llseek,
 };
+static const struct proc_ops stats_ops = { .proc_read = rd_stat };
 
 static void free_all(void)
 {
-	if (land.pe) {
-		remove_proc_entry("sdehdrlut_land", NULL);
-		land.pe = NULL;
-	}
-	if (port.pe) {
-		remove_proc_entry("sdehdrlut_port", NULL);
-		port.pe = NULL;
-	}
-	if (stat_pe) {
-		remove_proc_entry("sdehdrstat", NULL);
-		stat_pe = NULL;
-	}
-	kfree(land.buf);
-	kfree(port.buf);
-	land.buf = port.buf = NULL;
+	unsigned int slot;
+
+	proc_remove(land.entry);
+	proc_remove(port.entry);
+	proc_remove(stat_entry);
+	kvfree(land.buf);
+	kvfree(port.buf);
+	for (slot = 0; slot < MAX_ACTIVE; slot++)
+		kvfree(replacement[slot]);
 }
 
 static int __init s56_init(void)
 {
-	int rc;
+	int rc = -ENOMEM;
+	unsigned int slot;
 
-	land.buf = kzalloc(GAMUT_SZ, GFP_KERNEL);
-	port.buf = kzalloc(GAMUT_SZ, GFP_KERNEL);
-	if (!land.buf || !port.buf) {
-		free_all();
-		return -ENOMEM;
+	BUILD_BUG_ON(sizeof(struct call_data) > KRETPROBE_MAX_DATA_SIZE);
+	for (slot = 0; slot < MAX_ACTIVE; slot++) {
+		replacement[slot] = kvmalloc(GAMUT_SZ, GFP_KERNEL);
+		if (!replacement[slot])
+			goto fail;
 	}
 
-	land.pe = proc_create_data("sdehdrlut_land", 0644, NULL, &pops_tbl, &land);
-	port.pe = proc_create_data("sdehdrlut_port", 0644, NULL, &pops_tbl, &port);
-	stat_pe = proc_create("sdehdrstat", 0444, NULL, &pops_stat);
-	if (!land.pe || !port.pe || !stat_pe) {
-		free_all();
-		return -ENOMEM;
-	}
-
-	rc = register_kprobe(&kp);
-	if (rc) {
-		free_all();
-		return rc;
-	}
-
-	pr_info("sidecar56: loaded\n");
-	return 0;
+	land.entry = proc_create_data("sdehdrlut_land", 0644, NULL, &table_ops, &land);
+	port.entry = proc_create_data("sdehdrlut_port", 0644, NULL, &table_ops, &port);
+	stat_entry = proc_create("sdehdrstat", 0444, NULL, &stats_ops);
+	if (land.entry && port.entry && stat_entry)
+		rc = register_kretprobe(&probe);
+	if (!rc)
+		return 0;
+fail:
+	free_all();
+	return rc;
 }
 
 static void __exit s56_exit(void)
 {
-	unregister_kprobe(&kp);
+	unregister_kretprobe(&probe);
 	free_all();
-	pr_info("sidecar56: unloaded calls=%lu land=%lu port=%lu other=%lu\n",
-		calls, land.hits, port.hits, others);
 }
 module_init(s56_init);
 module_exit(s56_exit);

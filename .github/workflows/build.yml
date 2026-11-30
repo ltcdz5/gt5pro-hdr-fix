@@ -34,14 +34,18 @@ jobs:
 
       - name: Syntax check
         run: |
-          sh -n module/post-fs-data.sh
-          test -f module/webroot/index.html || { echo 'missing webui'; exit 1; }
-          sh -n module/webctl.sh
-          echo "shell ok"
+          for script in module/*.sh; do sh -n "$script"; done
+          test -f module/webroot/index.html
+          python3 -m unittest discover -s tests -v
+          cc -std=c11 -Wall -Wextra -Werror tests/lut_match.c -o /tmp/hdrfix-lut-test
+          /tmp/hdrfix-lut-test module/base_land.bin module/ghdr_lut.bin module/ghdr_port.bin
+          node tests/webui.mjs
 
       - name: Verify module payload
         run: |
-          test -f module/sidecar56.ko || { echo 'missing sidecar56.ko'; exit 1; }
+          for ko in module/sidecar56.ko module/sidecar56-opt184.ko; do
+            readelf -h "$ko" | grep -q AArch64
+          done
           for f in module/ghdr_lut.bin module/ghdr_port.bin module/base_land.bin; do
             test -f "$f" || { echo "missing $f"; exit 1; }
             sz=$(stat -c%s "$f")
@@ -127,9 +131,11 @@ jobs:
           if-no-files-found: error
 
       - name: Create Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && github.ref_name == steps.ver.outputs.version
         uses: softprops/action-gh-release@v2
         with:
           files: gt5pro-hdr-fix-*.zip
           body_path: release_notes.md
+          fail_on_unmatched_files: true
           generate_release_notes: false
+          prerelease: ${{ contains(steps.ver.outputs.version, '-') }}

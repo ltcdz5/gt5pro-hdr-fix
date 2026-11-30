@@ -10,94 +10,37 @@
 
 ---
 
-## 特性
+## v2.2-test
 
-- **只改 HDR**：白名单识别，SDR 内容完全不受影响
-- **横竖屏都支持**：各自独立校正表，按场景自动选择
-- **保持原厂亮度**：只调色温，不压亮度
-- **无侵入**：只改运行时显存里的表内容，**不写任何分区**
-- **随开机生效**：KernelSU 模块，装完重启即用
-- **可随时关掉**：一个参数或一条 `rmmod`
+- **HDR 色彩校正**通过 KernelSU 加载 `sidecar56`，只匹配已知的 3D LUT 指纹。已知横屏与竖屏表各用自己的校正 LUT。半屏、画中画和 OTA 后的新表取决于其实际指纹。
+- **HDR 亮度激发**在设备 XML 的 HDR 段调整播放器名单与 `factor=19.0`。实际触发由 ColorOS 决定。确认的条件和测试范围见[技术说明](module/README.md)。
+- **WebUI**支持横屏暗部、中调和高光分区调色，并保留我的预设、作者校准、原厂三种选择。校正或恢复在驱动下次提交 LUT 时生效。
+- **调试日志**可从 WebUI 启停，首次安装默认关闭。用户显式开启后会记住该设置。
 
----
+## 安装和更新
 
-## 效果
+从[预发布](https://github.com/ltcdz5/gt5pro-hdr-fix/releases/tag/v2.2-test)下载 ZIP，在 KernelSU 管理器中安装并重启。设备型号为 realme GT5 Pro（RMX3888）。ZIP 内包含两个构建，启动脚本按 ABI 选取对应的 `.ko`。
 
-在 realme GT5 Pro（RMX3888 / SM8650 / Android 16 / 内核 6.1.141）上验证：
+| 内核 | 验证范围 |
+|---|---|
+| `6.1.157-android14-11-o-gdb34703cc893` | ARM64 QEMU 使用模拟显示驱动，覆盖加载、换表、关闭和卸载 |
+| `6.1.141-android14-11-o-ltcdz5-v1.1-opt184` | 交叉编译和符号版本校验 |
 
-| 场景 | 修正前 | 修正后 |
-|---|---|---|
-| 横屏 HDR 白色 | 明显偏黄 | 接近中性，亮度保持 |
-| 横屏 HDR 中灰 | 偏棕 | 接近中性 |
-| 竖屏 HDR | 偏黄 | 白点灰点均中性，饱和度略增 |
-| **SDR 内容** | — | **完全不受影响**（实测 822 次调用全部放行）|
+KernelSU 在线更新地址继续指向 `main/update.json`，稳定渠道目前为 `v1.1`。预发布通过 Release 页面手动安装。
 
-主观评价来自实际观感比对与用户取色校准，不是仪器测量，不同批次可能有差异。
+## 管理
 
----
-
-## 安装
-
-1. 下载 [Releases](https://github.com/ltcdz5/gt5pro-hdr-fix/releases) 里的 zip
-2. 在 KernelSU 管理器中刷入
-3. 重启
-
-装好后不需要任何配置。
-
-验证：
-
-```bash
-su -c 'lsmod | grep sidecar56'
-su -c 'dmesg | grep sidecar56'      # 应看到 rc=0
-su -c 'cat /proc/sdehdrstat'        # 查看命中统计
+```sh
+su -c 'cat /proc/sdehdrstat'
+su -c 'sh /data/adb/modules/hdrfix/hdr_lut.sh status'
+su -c 'sh /data/adb/modules/hdrfix/hdr_lut.sh off'
+su -c 'sh /data/adb/modules/hdrfix/hdr_lut.sh on'
 ```
 
----
+`off` 会记住停用 LUT 的选择。WebUI「恢复原厂」停用横竖屏 LUT 校正，选择「作者校准」可恢复。亮度增强独立运行，由卸载钩子还原模块接管的显示 XML。若仅在 KernelSU 禁用整个模块，已经应用到 `/data/system` 的亮度覆盖可能残留，完整回退请从管理器卸载并重启。
 
-## 卸载 / 临时停用
-
-```bash
-# 临时停用（本次开机有效）
-su -c 'echo 0 > /sys/module/sidecar56/parameters/enable'
-su -c 'rmmod sidecar56'
-
-# 彻底卸载
-su -c 'rmmod sidecar56; rm -rf /data/adb/modules/hdrfix'
-```
-
----
-
-## 兼容性
-
-- 需要 **KernelSU**
-- 已验证：realme GT5 Pro（RMX3888 / SM8650 / Android 16 / 内核 6.1.141）
-- 模块内含**针对该内核构建的 `.ko`**，内核版本不一致会加载失败（不影响开机）
-- 表指纹是设备相关的，其他机型需自行采集
-
----
-
-## 已知边界
-
-| 场景 | 是否生效 | 说明 |
-|---|---|---|
-| 全屏 HDR 视频（横屏） | 是 | 显示进入 HDR 模式，指纹命中横屏表 |
-| 全屏 HDR 视频（竖屏） | 是 | 指纹命中竖屏表 |
-| **半屏 HDR + SDR 界面** | **是** | **走竖屏 HDR 路线**：SurfaceFlinger 把 HDR 色调映射后产出的表与竖屏 HDR 一致（或白点蓝偏低），命中竖屏补蓝表 |
-| 普通 SDR 内容 | 不修改 | SDR 指纹最高优先级放行（设计目标）|
-
-半屏场景实际走的就是竖屏 HDR 那条路，因此同样被修正。
-v1.0 文档里「半屏不生效」是当时的误判，已更正。
-
----
-
-## 文档
-
-原理、通道映射、调参方法、踩过的坑见 [module/README.md](module/README.md)。
-
-这个挂载点还能做什么、有哪些硬限制，见 [附：潜力与边界](module/README.md#附这个机制的潜力与边界仅供参考)。
-
----
+源码与审计依据见[技术说明](module/README.md)。
 
 ## 许可
 
-GPL-3.0
+项目 GPL-3.0，内核模块源码使用其 SPDX 声明的 GPL-2.0-only。

@@ -1,6 +1,7 @@
 id=hdrfix
-name=GT5Pro HDR 增强（测试版）
-version=v2.0-test
-versionCode=40
+name=GT5Pro HDR 增强
+version=v2.2-test
+versionCode=42
 author=ltcdz5
-description=测试版：HDR 亮度激发（factor 19，横屏生效）+ 3D LUT 色彩校准。WebUI 支持「我的预设 / 作者校准 / 原厂」三种状态。仅对 HDR 生效。
+description=① HDR 亮度激发（factor 19，横屏播放才生效，电量需≥20%）② 3D LUT 色彩校准（开机稳定后延迟写入，避免相机冲突；hdr_lut.sh on/off 手动切换）。仅对 HDR 生效。
+updateJson=https://raw.githubusercontent.com/ltcdz5/gt5pro-hdr-fix/main/update.json

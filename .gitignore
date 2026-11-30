@@ -3,3 +3,12 @@
 release_notes.md
 .DS_Store
 Thumbs.db
+
+/src/.*.cmd
+/src/*.o
+/src/*.mod
+/src/*.mod.c
+/src/*.ko
+/src/Module.symvers
+/src/modules.order
+__pycache__/

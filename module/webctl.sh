@@ -1,111 +1,138 @@
 #!/system/bin/sh
-# HDR Fix WebUI 后端（分区 RGB 增益：暗部 / 中调 / 高光）
 MODDIR=${0%/*}
 CONF=/data/adb/hdrfix.conf
 DIR=/data/adb/hdrfix
-UP=$DIR/upload.b64
 CUSTOM=$DIR/land_custom.bin
 PROC=/proc/sdehdrlut_land
-
-mkdir -p "$DIR" 2>/dev/null
-
-getk() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | head -1; }
-setk() {
-  [ -f "$CONF" ] || : > "$CONF"
-  if grep -q "^$1=" "$CONF" 2>/dev/null; then
-    sed -i "s|^$1=.*|$1=$2|" "$CONF"
-  else
-    echo "$1=$2" >> "$CONF"
-  fi
+ENABLE=/sys/module/sidecar56/parameters/enable
+KEYS='rlo glo blo rmid gmid bmid rhi ghi bhi'
+umask 077
+mkdir -p "$DIR" || exit 1
+case "$1" in
+  json|apply|enable|saveuser|loaduser|reset)
+    exec 9>"$DIR/control.lock" || exit 1
+    if [ -x /data/adb/ksu/bin/busybox ]; then
+      /data/adb/ksu/bin/busybox flock -x 9 || exit 1
+    else
+      flock -x 9 || exit 1
+    fi
+    export HDRFIX_LOCKED=1
+    ;;
+esac
+same_lut() {
+  reference=$(sha256sum < "$1") && live=$(sha256sum < "$2") && [ "$reference" = "$live" ]
 }
-
+getk() { sed -n "s/^$1=//p" "$2" 2>/dev/null | head -1; }
+valid_gain() { printf '%s\n' "$1" | grep -Eq '^(0\.[6-9][0-9]|1\.[0-7][0-9]|1\.80)$'; }
+fail() { echo "$*" >&2; exit 1; }
+work=
+trap '[ -z "$work" ] || rm -f "$work"/lut "$work"/conf; [ -z "$work" ] || rmdir "$work"' EXIT
+stage() { work=$(mktemp -d "$DIR/apply.XXXXXX") || exit 1; }
+apply_preset() {
+  choice=$1; lut=$2
+  if [ "$choice" = stock ]; then
+    if [ -e "$ENABLE" ]; then echo 0 > "$ENABLE" || fail '无法停用 LUT'; fi
+    mv -f "$work/conf" "$CONF" && rm -f "$CUSTOM" || exit 1
+    return
+  fi
+  [ ! -f "$DIR/skip_sidecar" ] || fail 'LUT 已手动关闭，请先运行 hdr_lut.sh on'
+  [ -f "$lut" ] && [ "$(wc -c < "$lut")" -eq 39536 ] || fail 'LUT 文件无效'
+  if [ ! -e "$PROC" ]; then sh "$MODDIR/hdr_lut.sh" prepare || fail 'LUT 未加载'; fi
+  cat "$lut" > "$PROC" && same_lut "$lut" "$PROC" || fail 'LUT 写入失败'
+  if [ "$lut" = "$work/lut" ] || [ "$lut" = "$DIR/user_preset.bin" ]; then
+    cp "$lut" "$work/lut.persist" && mv -f "$work/lut.persist" "$CUSTOM" || { rm -f "$work/lut.persist"; exit 1; }
+  else
+    rm -f "$CUSTOM" || exit 1
+  fi
+  mv -f "$work/conf" "$CONF" && echo 1 > "$ENABLE" || exit 1
+}
 case "$1" in
   json)
-    out=""
-    for k in rlo glo blo rmid gmid bmid rhi ghi bhi; do
-      v=$(getk $k)
-      [ -n "$v" ] || {
-        case $k in
-          blo) v=1.20 ;; bmid) v=1.33 ;; bhi) v=1.10 ;; *) v=1.00 ;;
-        esac
-      }
-      out="$out\"$k\":\"$v\","
+    preset=$(getk preset "$CONF")
+    if [ "$preset" = stock ] && [ "$(getk enable "$CONF")" = 1 ] && [ -f "$CUSTOM" ]; then preset=custom; fi
+    case "$preset" in stock|user|cal|custom) ;; *) preset=cal;; esac
+    printf '{'
+    for key in $KEYS; do
+      v=$(getk "$key" "$CONF")
+      valid_gain "$v" || v=$(getk "$key" "$MODDIR/preset_cal.conf")
+      valid_gain "$v" || v=1.00
+      printf '"%s":"%s",' "$key" "$v"
     done
-    en=$(cat /sys/module/sidecar56/parameters/enable 2>/dev/null)
-    [ -n "$en" ] || en=0
-    st=$(cat /proc/sdehdrstat 2>/dev/null | tr -d '\n')
-    hc=0; [ -f "$CUSTOM" ] && hc=1
-    pre=$(getk preset); [ -n "$pre" ] || pre=cal
-    hu=0; [ -f "$DIR/user_preset.conf" ] && hu=1
-    printf '{%s"enable":"%s","custom":"%s","preset":"%s","hasuser":"%s","stats":"%s"}\n' "$out" "$en" "$hc" "$pre" "$hu" "$st"
+    en=0; [ "$(cat "$ENABLE" 2>/dev/null)" != 1 ] || en=1
+    stats=$(cat /proc/sdehdrstat 2>/dev/null | tr -cd 'a-zA-Z0-9= x-')
+    user=0; [ ! -f "$DIR/user_preset.conf" ] || user=1
+    custom=0; [ ! -f "$CUSTOM" ] || custom=1
+    printf '"enable":"%s","custom":"%s","preset":"%s","hasuser":"%s","stats":"%s"}\n' "$en" "$custom" "$preset" "$user" "$stats"
     ;;
-  begin) rm -f "$UP"; : > "$UP"; echo ok ;;
-  chunk) printf '%s' "$2" >> "$UP" ;;
-  commit)
-    [ -s "$UP" ] || { echo empty; exit 1; }
-    base64 -d < "$UP" > "$CUSTOM.tmp" 2>/dev/null || { echo decode-fail; exit 1; }
-    sz=$(stat -c %s "$CUSTOM.tmp" 2>/dev/null)
-    if [ "$sz" != "39536" ]; then rm -f "$CUSTOM.tmp"; echo "bad-size:$sz"; exit 1; fi
-    mv -f "$CUSTOM.tmp" "$CUSTOM"
-    cat "$CUSTOM" > "$PROC" 2>/dev/null || { echo write-fail; exit 1; }
-    echo ok
-    ;;
-  save)
-    setk rlo "$2";  setk glo "$3";  setk blo "$4"
-    setk rmid "$5"; setk gmid "$6"; setk bmid "$7"
-    setk rhi "$8";  setk ghi "$9";  setk bhi "${10}"
-    echo ok
+  apply)
+    [ "$#" -eq 11 ] || fail '参数数量错误'
+    [ "${#2}" -eq 52716 ] || fail 'LUT 长度错误'
+    stage
+    printf '%s' "$2" | base64 -d > "$work/lut" || fail 'LUT 解码失败'
+    shift 2
+    for key in $KEYS; do
+      valid_gain "$1" || fail '增益超出范围'
+      printf '%s=%s\n' "$key" "$1"
+      shift
+    done > "$work/conf"
+    printf 'preset=custom\nenable=1\n' >> "$work/conf"
+    apply_preset custom "$work/lut"
     ;;
   enable)
-    echo "$2" > /sys/module/sidecar56/parameters/enable 2>/dev/null
-    setk enable "$2"
-    echo ok
+    case "$2" in 0|1) ;; *) exit 1;; esac
+    if [ "$2" = 1 ]; then
+      [ "$(getk preset "$CONF")" != stock ] || fail '请先选择校准预设'
+      sh "$MODDIR/hdr_lut.sh" on
+    else
+      [ ! -e "$ENABLE" ] || echo 0 > "$ENABLE" || exit 1
+    fi
     ;;
   saveuser)
-    # 保存当前状态为「我的预设」（用户可随时覆盖）
-    cp -f "$CONF" "$DIR/user_preset.conf" 2>/dev/null
+    stage
+    if [ -f "$CONF" ]; then src=$CONF; else src=$MODDIR/preset_cal.conf; fi
+    cp "$src" "$work/conf" || exit 1
     if [ -f "$CUSTOM" ]; then
-      cp -f "$CUSTOM" "$DIR/user_preset.bin" 2>/dev/null
+      cp "$CUSTOM" "$work/lut" && mv -f "$work/lut" "$DIR/user_preset.bin" || exit 1
     else
-      rm -f "$DIR/user_preset.bin"
+      rm -f "$DIR/user_preset.bin" || exit 1
     fi
-    setk preset user
-    echo ok
+    mv -f "$work/conf" "$DIR/user_preset.conf"
     ;;
-  loaduser)
-    [ -f "$DIR/user_preset.conf" ] || { echo no-preset; exit 1; }
-    for k in rlo glo blo rmid gmid bmid rhi ghi bhi; do
-      v=$(sed -n "s/^$k=//p" "$DIR/user_preset.conf" 2>/dev/null | head -1)
-      [ -n "$v" ] && setk $k "$v"
-    done
-    if [ -f "$DIR/user_preset.bin" ]; then
-      cp -f "$DIR/user_preset.bin" "$CUSTOM" 2>/dev/null
-      cat "$CUSTOM" > "$PROC" 2>/dev/null
-    fi
-    setk preset user
-    echo ok
-    ;;
-  reset)
-    # reset cal   = 恢复我的校准（ghdr_lut.bin + preset_cal.conf 的增益）
-    # reset stock = 恢复原厂（base_land.bin + 增益全 1.00）
-    MODE="$2"
-    [ -n "$MODE" ] || MODE=cal
-    rm -f "$CUSTOM"
-    if [ "$MODE" = "stock" ]; then
-      for k in rlo glo blo rmid gmid bmid rhi ghi bhi; do setk $k 1.00; done
-      cat "$MODDIR/base_land.bin" > "$PROC" 2>/dev/null
-      setk preset stock
+  loaduser|reset)
+    stage
+    if [ "$1" = loaduser ]; then
+      src=$DIR/user_preset.conf
+      [ -f "$src" ] || fail '还没有保存过预设'
+      choice=user
+      lut=$MODDIR/ghdr_lut.bin
+      if [ -f "$DIR/user_preset.bin" ]; then lut=$DIR/user_preset.bin
+      elif [ "$(getk preset "$src")" = stock ]; then choice=stock; fi
     else
-      for k in rlo glo blo rmid gmid bmid rhi ghi bhi; do
-        v=$(sed -n "s/^$k=//p" "$MODDIR/preset_cal.conf" 2>/dev/null | head -1)
-        [ -n "$v" ] || v=1.00
-        setk $k "$v"
-      done
-      cat "$MODDIR/ghdr_lut.bin" > "$PROC" 2>/dev/null
-      setk preset cal
+      choice=${2:-cal}; src=$MODDIR/preset_cal.conf; lut=$MODDIR/ghdr_lut.bin
+      case "$choice" in cal|stock) ;; *) exit 1;; esac
     fi
-    echo ok
+    for key in $KEYS; do
+      v=1.00
+      if [ "$choice" != stock ]; then v=$(getk "$key" "$src"); valid_gain "$v" || v=1.00; fi
+      printf '%s=%s\n' "$key" "$v"
+    done > "$work/conf"
+    en=1; [ "$choice" != stock ] || en=0
+    printf 'preset=%s\nenable=%s\n' "$choice" "$en" >> "$work/conf"
+    apply_preset "$choice" "$lut"
     ;;
-  stats) cat /proc/sdehdrstat 2>/dev/null ;;
-  *) echo 'usage: webctl.sh json|begin|chunk <b64>|commit|save r g b x9|enable 0|1|reset [cal|stock]|saveuser|loaduser|stats' ;;
+  debug)
+    # debug [行数] —— 输出调试日志（默认最近 200 行）
+    N="${2:-200}"
+    if [ -f /data/adb/hdrfix/debug.log ]; then
+      tail -n "$N" /data/adb/hdrfix/debug.log 2>/dev/null
+    else
+      echo "(无日志)"
+    fi
+    ;;
+  debugctl)
+    # debugctl start|stop|status|clear
+    sh "$MODDIR/debug.sh" "$2" 2>&1
+    ;;
+  stats) cat /proc/sdehdrstat ;;
+  *) echo 'usage: webctl.sh json|apply|enable|reset|saveuser|loaduser|debug|debugctl|stats' >&2; exit 1 ;;
 esac

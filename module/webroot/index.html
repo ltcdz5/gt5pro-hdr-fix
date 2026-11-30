@@ -38,6 +38,10 @@ button.ghost{flex:1;border:none;border-radius:14px;padding:13px;font-size:15px;f
   background:var(--surf2);color:var(--on);cursor:pointer}
 button:disabled{opacity:.5}
 .mono{font-size:12px;color:var(--on2);font-family:ui-monospace,monospace;word-break:break-all;line-height:1.65}
+.logbox{width:100%;height:200px;margin-top:10px;padding:10px;border-radius:12px;
+  border:1px solid var(--outline);background:var(--surf2);color:var(--on);
+  font-family:ui-monospace,monospace;font-size:11px;line-height:1.5;
+  resize:vertical;white-space:pre;overflow:auto}
 .pill{padding:3px 11px;border-radius:999px;font-size:12px;background:var(--surf2);color:var(--on2)}
 .pill.on{background:var(--pri);color:#fff}
 #msg{position:fixed;left:50%;bottom:86px;transform:translateX(-50%);background:var(--on);color:var(--surf);
@@ -87,6 +91,22 @@ button:disabled{opacity:.5}
     <button class="ghost" id="btnResetCal">恢复作者校准</button>
     <button class="ghost" id="btnResetStock">恢复原厂</button>
   </div>
+</div>
+
+<div class="card">
+  <div class="row">
+    <div><div class="t">调试日志</div><div class="s" id="dbgInfo">点「刷新」加载</div></div>
+    <div class="pill" id="dbgPill">--</div>
+  </div>
+  <div class="s">只在状态变化时记录，几乎不耗电。遇到 HDR 不亮的问题：播着 HDR → 刷新 → 复制 → 发给作者。</div>
+  <div class="s" id="dbgSwInfo"></div>
+  <div class="btns">
+    <button class="ghost" id="btnDbgRefresh">刷新</button>
+    <button class="ghost" id="btnDbgCopy">复制</button>
+    <button class="ghost" id="btnDbgOn">开启日志</button>
+    <button class="ghost" id="btnDbgOff">关闭日志</button>
+  </div>
+  <textarea class="logbox" id="dbgLog" readonly placeholder="点「刷新」加载日志…"></textarea>
 </div>
 
 <div class="card">
@@ -247,58 +267,96 @@ async function loadBase(){
   if (baseBytes) return baseBytes;
   var r = await SH("base64 -w0 " + BASE_URL);
   if (r.errno !== 0 || !r.stdout){ TOAST("读取基准表失败"); return null; }
-  baseBytes = b64dec(r.stdout.replace(/\s/g,""));
+  const bytes = b64dec(r.stdout.replace(/\s/g,""));
+  if (bytes.length !== 39536) throw new Error("invalid LUT size");
+  baseBytes = bytes;
   baseW = rdEntry(baseBytes, 16*289+16*17+16);
   baseM = rdEntry(baseBytes, 8*289+8*17+8);
   baseL = rdEntry(baseBytes, 4*289+4*17+4);
   return baseBytes;
 }
-async function apply(){
-  var btn = document.getElementById("btnApply");
-  readSliders();
-  btn.disabled = true;
-  try{
-    var src = await loadBase(); if(!src) return;
-    var out = buildTable(src, G);
-    var b64 = b64enc(out);
-    await SH("sh " + MODDIR + "/webctl.sh begin");
-    var CH = 8000;
-    for (var i=0;i<b64.length;i+=CH){
-      var rr = await SH("sh " + MODDIR + "/webctl.sh chunk '" + b64.slice(i, i+CH) + "'");
-      if (rr.errno !== 0){ TOAST("写入中断"); return; }
-    }
-    var c = await SH("sh " + MODDIR + "/webctl.sh commit");
-    if ((c.stdout||"").trim() !== "ok"){ TOAST("提交失败: " + (c.stdout||"").trim()); return; }
-    await SH("sh " + MODDIR + "/webctl.sh save " +
-      G.lo.r.toFixed(2)  + " " + G.lo.g.toFixed(2)  + " " + G.lo.b.toFixed(2)  + " " +
-      G.mid.r.toFixed(2) + " " + G.mid.g.toFixed(2) + " " + G.mid.b.toFixed(2) + " " +
-      G.hi.r.toFixed(2)  + " " + G.hi.g.toFixed(2)  + " " + G.hi.b.toFixed(2));
-    await SH("sh " + MODDIR + "/webctl.sh enable 1");
-    TOAST("已应用");
+let busy = false;
+async function change(command, success) {
+  if (busy) return;
+  busy = true;
+  const buttons = ["btnApply", "btnSaveUser", "btnLoadUser", "btnResetCal", "btnResetStock"];
+  buttons.forEach(id => document.getElementById(id).disabled = true);
+  try {
+    const result = await SH("sh " + MODDIR + "/webctl.sh " + command);
+    if (result.errno !== 0) { TOAST(result.stderr.trim() || "操作失败"); return; }
+    TOAST(success);
     await loadState();
-  } finally { btn.disabled = false; }
+  } finally {
+    busy = false;
+    buttons.forEach(id => document.getElementById(id).disabled = false);
+  }
 }
-async function saveUser(){
-  await SH("sh " + MODDIR + "/webctl.sh saveuser");
-  TOAST("已保存为我的预设");
-  await loadState();
+async function apply() {
+  if (busy) return;
+  try {
+    const src = await loadBase();
+    if (!src) return;
+    readSliders();
+    const gains = [G.lo, G.mid, G.hi].flatMap(z => [z.r, z.g, z.b]);
+    if (!gains.every(Number.isFinite)) { TOAST("增益无效"); return; }
+    const encoded = b64enc(buildTable(src, G));
+    await change("apply '" + encoded + "' " + gains.map(v => v.toFixed(2)).join(" "), "已保存，下次显示提交时生效");
+  } catch (e) { TOAST("无法生成 LUT"); }
 }
-async function loadUser(){
-  var r = await SH("sh " + MODDIR + "/webctl.sh loaduser");
-  if(String(r).indexOf("no-preset") >= 0) TOAST("还没有保存过预设");
-  else TOAST("已载入我的预设");
-  await loadState();
+function saveUser() { return change("saveuser", "已保存为我的预设"); }
+function loadUser() { return change("loaduser", "已载入我的预设"); }
+async function dbgRefresh(){
+  var r = await SH("sh " + MODDIR + "/webctl.sh debug 200");
+  var txt = r.stdout || "(空)";
+  document.getElementById("dbgLog").value = txt;
+  var lines = txt.split("\n").filter(function(x){ return x.length; }).length;
+  document.getElementById("dbgInfo").textContent = "最近 " + lines + " 行";
+  var st = await SH("sh " + MODDIR + "/webctl.sh debugctl status");
+  var s = dbgParseStatus(st.stdout);
+  var pill = document.getElementById("dbgPill");
+  pill.textContent = s.running ? "记录中" : "已停止";
+  pill.className = "pill" + (s.running ? " on" : "");
+  var info = document.getElementById("dbgSwInfo");
+  if (s.running) {
+    info.textContent = "状态：开启中（在播 HDR 时保持开启，方便抓现场）";
+  } else if (s.sw === "0") {
+    info.textContent = "状态：已关闭，重启后也不会自启。";
+  } else {
+    info.textContent = "状态：本次停止，重启后仍会自动开启。";
+  }
 }
-async function resetCal(){
-  await SH("sh " + MODDIR + "/webctl.sh reset cal");
-  TOAST("已恢复我的校准");
-  await loadState();
+function dbgCopy(){
+  var t = document.getElementById("dbgLog");
+  if(!t.value){ TOAST("没有日志"); return; }
+  t.removeAttribute("readonly");
+  t.select();
+  t.setSelectionRange(0, t.value.length);
+  var ok = false;
+  try{ ok = document.execCommand("copy"); }catch(e){}
+  t.setAttribute("readonly","readonly");
+  if(ok) TOAST("已复制到剪贴板");
+  else {
+    // 兜底：用 navigator.clipboard
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(t.value).then(function(){ TOAST("已复制"); },
+        function(){ TOAST("复制失败，请手动长按选择"); });
+    } else TOAST("复制失败，请手动长按选择");
+  }
 }
-async function resetStock(){
-  await SH("sh " + MODDIR + "/webctl.sh reset stock");
-  TOAST("已恢复原厂");
-  await loadState();
+async function dbgSet(on){
+  await SH("sh " + MODDIR + "/webctl.sh debugctl " + (on ? "start" : "stop"));
+  TOAST(on ? "日志已开启（本次开机起持续记录）" : "日志已关闭（重启后不再自启）");
+  await dbgRefresh();
 }
+function dbgParseStatus(out){
+  var s = String(out||"");
+  var running = s.indexOf("running") >= 0;
+  var m = s.match(/sw=(\d)/);
+  var sw = m ? m[1] : "1";
+  return { running: running, sw: sw };
+}
+function resetCal() { return change("reset cal", "已恢复作者校准"); }
+function resetStock() { return change("reset stock", "色彩校正已关闭，下次显示提交时恢复"); }
 document.getElementById("seg").addEventListener("click", function(e){
   var b = e.target.closest("button[data-z]");
   if(!b) return;
@@ -313,6 +371,10 @@ document.getElementById("seg").addEventListener("click", function(e){
   document.getElementById(id).addEventListener("input", syncLabels);
 });
 document.getElementById("btnApply").addEventListener("click", apply);
+document.getElementById("btnDbgRefresh").addEventListener("click", dbgRefresh);
+document.getElementById("btnDbgCopy").addEventListener("click", dbgCopy);
+document.getElementById("btnDbgOn").addEventListener("click", function(){ dbgSet(true); });
+document.getElementById("btnDbgOff").addEventListener("click", function(){ dbgSet(false); });
 document.getElementById("btnSaveUser").addEventListener("click", saveUser);
 document.getElementById("btnLoadUser").addEventListener("click", loadUser);
 document.getElementById("btnResetCal").addEventListener("click", resetCal);
@@ -323,7 +385,7 @@ document.getElementById("btnResetStock").addEventListener("click", resetStock);
     if(!t) t = (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
     document.documentElement.setAttribute("data-theme", t);
   }catch(e){}
-  loadBase().then(loadState);
+  loadBase().then(loadState).catch(() => TOAST("读取基准表失败"));
 })();
 </script>
 </body>
