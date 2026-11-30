@@ -27,10 +27,25 @@ int main(int argc, char **argv)
 	table[10028] = 97;
 	assert(lut_kind(fnv32(table, sizeof(table)), table, 1) == LUT_OTHER);
 	table[10028] = 96;
-	assert(lut_kind(fnv32(table, sizeof(table)), table, 1) == LUT_PORT);
+	assert(lut_kind(fnv32(table, sizeof(table)), table, 1) == LUT_PORT_FALLBACK);
 	assert(lut_kind(0x8777be4fu, table, 1) == LUT_OTHER);
 	assert(lut_kind(0xb9b4c7e9u, table, 1) == LUT_LAND);
-	assert(lut_kind(0xb9b4c7e9u, table, 0) == LUT_PORT);
+	assert(lut_kind(0xb9b4c7e9u, table, 0) == LUT_PORT_FALLBACK);
+	{
+		unsigned char cached[GAMUT_SZ];
+		struct lut_fingerprint_cache cache = { .bytes = cached };
+		unsigned int fingerprint = fnv32(table, sizeof(table));
+
+		assert(!lut_cached_fingerprint(&cache, table, &fingerprint));
+		lut_cache_store(&cache, table, fingerprint);
+		assert(lut_cached_fingerprint(&cache, table, &fingerprint));
+		assert(fingerprint == fnv32(table, sizeof(table)));
+		for (size_t offset = 0; offset < sizeof(table); offset++) {
+			table[offset] ^= 1;
+			assert(!lut_cached_fingerprint(&cache, table, &fingerprint));
+			table[offset] ^= 1;
+		}
+	}
 	table[8] = 2;
 	assert(!lut_valid(table));
 	table[8] = 1;

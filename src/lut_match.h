@@ -2,13 +2,25 @@
 #ifndef HDRFIX_LUT_MATCH_H
 #define HDRFIX_LUT_MATCH_H
 
+#ifdef __KERNEL__
+#include <linux/string.h>
+#else
+#include <string.h>
+#endif
+
 #define GAMUT_SZ 39536
 #define GAMUT_COL_OFFSET 204
 #define GAMUT_COL_END 39532
 #define GAMUT_WHITE_INDEX (17 * 17 * 17 - 1)
 #define GAMUT_WHITE_OFFSET (GAMUT_COL_OFFSET + (GAMUT_WHITE_INDEX / 4 + GAMUT_WHITE_INDEX % 4 * 1229) * 8)
 
-enum lut_kind { LUT_OTHER, LUT_LAND, LUT_PORT };
+enum lut_kind { LUT_OTHER, LUT_LAND, LUT_PORT, LUT_PORT_FALLBACK };
+
+struct lut_fingerprint_cache {
+	unsigned char *bytes;
+	unsigned int fingerprint;
+	int valid;
+};
 
 static inline unsigned int fnv32(const unsigned char *p, unsigned int len)
 {
@@ -17,6 +29,23 @@ static inline unsigned int fnv32(const unsigned char *p, unsigned int len)
 	while (len--)
 		hash = (hash ^ *p++) * 16777619u;
 	return hash;
+}
+
+static inline int lut_cached_fingerprint(const struct lut_fingerprint_cache *cache,
+					const unsigned char *payload, unsigned int *fingerprint)
+{
+	if (!cache->valid || memcmp(cache->bytes, payload, GAMUT_SZ))
+		return 0;
+	*fingerprint = cache->fingerprint;
+	return 1;
+}
+
+static inline void lut_cache_store(struct lut_fingerprint_cache *cache,
+				   const unsigned char *payload, unsigned int fingerprint)
+{
+	memcpy(cache->bytes, payload, GAMUT_SZ);
+	cache->fingerprint = fingerprint;
+	cache->valid = 1;
 }
 
 static inline enum lut_kind lut_kind(unsigned int fp, const unsigned char *payload, int land_ready)
@@ -37,7 +66,7 @@ static inline enum lut_kind lut_kind(unsigned int fp, const unsigned char *paylo
 	blue = white[0] | ((unsigned int)(white[1] & 0x0f) << 8);
 	red = white[4] | ((unsigned int)white[5] << 8) |
 	      ((unsigned int)white[6] << 16) | ((unsigned int)white[7] << 24);
-	return red && blue * 100ULL < red * 97ULL ? LUT_PORT : LUT_OTHER;
+	return red && blue * 100ULL < red * 97ULL ? LUT_PORT_FALLBACK : LUT_OTHER;
 }
 
 static inline int lut_mode17(const unsigned char *p)

@@ -37,11 +37,35 @@ static u8 *replacement[MAX_ACTIVE];
 static bool slot_busy[MAX_ACTIVE];
 static struct proc_dir_entry *stat_entry;
 static DEFINE_RAW_SPINLOCK(table_lock);
+static DEFINE_RAW_SPINLOCK(fingerprint_lock);
 static DEFINE_MUTEX(table_io_lock);
 static atomic_long_t calls, others;
+static atomic_long_t cache_hits, fallback_hits;
+static struct lut_fingerprint_cache fingerprint_cache;
 static u32 last_fp;
 static int enable = 1;
 module_param(enable, int, 0600);
+
+static u32 fingerprint(const u8 *payload)
+{
+	u32 fp;
+
+	if (!fingerprint_cache.bytes || !raw_spin_trylock(&fingerprint_lock))
+		return fnv32(payload, GAMUT_SZ);
+	if (lut_cached_fingerprint(&fingerprint_cache, payload, &fp)) {
+		raw_spin_unlock(&fingerprint_lock);
+		atomic_long_inc(&cache_hits);
+		return fp;
+	}
+	raw_spin_unlock(&fingerprint_lock);
+
+	fp = fnv32(payload, GAMUT_SZ);
+	if (raw_spin_trylock(&fingerprint_lock)) {
+		lut_cache_store(&fingerprint_cache, payload, fp);
+		raw_spin_unlock(&fingerprint_lock);
+	}
+	return fp;
+}
 
 static int enter(struct kretprobe_instance *instance, struct pt_regs *regs)
 {
@@ -50,6 +74,7 @@ static int enter(struct kretprobe_instance *instance, struct pt_regs *regs)
 	struct table *table;
 	const u8 *payload;
 	unsigned long flags;
+	enum lut_kind kind;
 	u32 fp;
 	unsigned int slot;
 
@@ -62,10 +87,12 @@ static int enter(struct kretprobe_instance *instance, struct pt_regs *regs)
 		return 1;
 
 	atomic_long_inc(&calls);
-	fp = fnv32(payload, GAMUT_SZ);
+	fp = fingerprint(payload);
 	WRITE_ONCE(last_fp, fp);
-	switch (lut_kind(fp, payload, READ_ONCE(land.buf) != NULL)) {
+	kind = lut_kind(fp, payload, READ_ONCE(land.buf) != NULL);
+	switch (kind) {
 	case LUT_LAND: table = &land; break;
+	case LUT_PORT_FALLBACK:
 	case LUT_PORT: table = &port; break;
 	default: goto skip;
 	}
@@ -90,6 +117,8 @@ static int enter(struct kretprobe_instance *instance, struct pt_regs *regs)
 	call->slot = slot;
 	cfg->payload = replacement[slot];
 	atomic_long_inc(&table->hits);
+	if (kind == LUT_PORT_FALLBACK)
+		atomic_long_inc(&fallback_hits);
 	return 0;
 
 skip:
@@ -202,12 +231,13 @@ out:
 
 static ssize_t rd_stat(struct file *file, char __user *buf, size_t len, loff_t *pos)
 {
-	char stats[192];
+	char stats[256];
 	int size = scnprintf(stats, sizeof(stats),
-		"calls=%ld land=%ld port=%ld other=%ld fp=%#010x en=%d missed=%d\n",
+		"calls=%ld land=%ld port=%ld other=%ld fp=%#010x en=%d missed=%d cache=%ld fallback=%ld\n",
 		atomic_long_read(&calls), atomic_long_read(&land.hits),
 		atomic_long_read(&port.hits), atomic_long_read(&others),
-		READ_ONCE(last_fp), READ_ONCE(enable), READ_ONCE(probe.nmissed));
+		READ_ONCE(last_fp), READ_ONCE(enable), READ_ONCE(probe.nmissed),
+		atomic_long_read(&cache_hits), atomic_long_read(&fallback_hits));
 
 	return simple_read_from_buffer(buf, len, pos, stats, size);
 }
@@ -227,6 +257,7 @@ static void free_all(void)
 	proc_remove(stat_entry);
 	kvfree(land.buf);
 	kvfree(port.buf);
+	kvfree(fingerprint_cache.bytes);
 	for (slot = 0; slot < MAX_ACTIVE; slot++)
 		kvfree(replacement[slot]);
 }
@@ -242,6 +273,7 @@ static int __init s56_init(void)
 		if (!replacement[slot])
 			goto fail;
 	}
+	fingerprint_cache.bytes = kvmalloc(GAMUT_SZ, GFP_KERNEL | __GFP_NOWARN);
 
 	land.entry = proc_create_data("sdehdrlut_land", 0644, NULL, &table_ops, &land);
 	port.entry = proc_create_data("sdehdrlut_port", 0644, NULL, &table_ops, &port);

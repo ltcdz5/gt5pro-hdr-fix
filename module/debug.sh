@@ -73,7 +73,7 @@ case "$1" in
       # ---- 慢字段：每 SLOW 个 tick 刷新一次 ----
       if [ $((N % SLOW)) -eq 0 ]; then
         BAT=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
-        AP=$(dumpsys activity activities 2>/dev/null | grep topResumedActivity | grep -oE '(tv|com)\.[a-z0-9.]+' | head -1)
+        AP=$(dumpsys activity activities 2>/dev/null | awk '/topResumedActivity/ && match($0, /(tv|com)\.[a-z0-9.]+/) {print substr($0, RSTART, RLENGTH); exit}')
         SET=$(settings get system screen_brightness 2>/dev/null)
         MODE=$(settings get system screen_brightness_mode 2>/dev/null)
         LP=$(settings get global low_power 2>/dev/null)
@@ -81,21 +81,19 @@ case "$1" in
 
       # ---- nits：只在背光变化时查（72ms，贵）----
       if [ "$BL" != "$PREV_BL" ]; then
-        DN=$(dumpsys SurfaceFlinger 2>/dev/null | grep -oE 'displayBrightnessNits=[0-9.]*' | head -1 | cut -d= -f2)
+        DN=$(dumpsys SurfaceFlinger 2>/dev/null | awk 'match($0, /displayBrightnessNits=[0-9.]*/) {value=substr($0, RSTART, RLENGTH); sub(/^[^=]*=/, "", value); print value; exit}')
         PREV_BL="$BL"
       fi
 
       CUR="$AP|$ST|$BL|$DN|$BAT|$SET|$MODE|$LP"
-      NOW=$(date +%H:%M:%S)
-
       if [ "$CUR" != "$PREV" ]; then
-        echo "$NOW | $AP | hdr=$ST | bl=$BL | nits=$DN | bat=$BAT | set=$SET mode=$MODE lp=$LP" >> "$LOG"
+        echo "$(date +%H:%M:%S) | $AP | hdr=$ST | bl=$BL | nits=$DN | bat=$BAT | set=$SET mode=$MODE lp=$LP" >> "$LOG"
         PREV="$CUR"; HB=0
       else
         HB=$((HB+1))
         # 每 SLOW*2 个 tick（约 60 秒）心跳一次
         if [ "$HB" -ge $((SLOW*2)) ]; then
-          echo "$NOW | (心跳) | bat=$BAT" >> "$LOG"
+          echo "$(date +%H:%M:%S) | (心跳) | bat=$BAT" >> "$LOG"
           HB=0
         fi
       fi

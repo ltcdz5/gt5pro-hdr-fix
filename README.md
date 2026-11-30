@@ -10,7 +10,7 @@
 
 ---
 
-## v2.3-test
+## v2.4-test
 
 - **HDR 色彩校正**通过 KernelSU 加载 `sidecar56`。已知 SDR 表直接放行，已知横竖屏 HDR 表各用自己的校正 LUT。保留白点兜底，用于兼容部分竖屏、半屏和画中画 HDR 表。
 - **HDR 亮度激发**在设备 XML 的 HDR 段调整播放器名单与 `factor=19.0`。实际触发由 ColorOS 决定。确认的条件和测试范围见[技术说明](module/README.md)。
@@ -19,7 +19,7 @@
 
 ## 安装和更新
 
-从[预发布](https://github.com/ltcdz5/gt5pro-hdr-fix/releases/tag/v2.3-test)下载 ZIP，在 KernelSU 管理器中安装并重启。设备型号为 realme GT5 Pro（RMX3888）。ZIP 内包含两个构建，启动脚本按 ABI 选取对应的 `.ko`。
+从[预发布](https://github.com/ltcdz5/gt5pro-hdr-fix/releases/tag/v2.4-test)下载 ZIP，在 KernelSU 管理器中安装并重启。设备型号为 realme GT5 Pro（RMX3888）。ZIP 内包含两个构建，启动脚本按 ABI 选取对应的 `.ko`。
 
 | 内核 | 验证范围 |
 |---|---|
