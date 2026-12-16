@@ -54,8 +54,7 @@ jobs:
           done
 
       - name: Sync update.json
-        # 预发布版本（-test/-beta/-rc）不同步，避免推给正式用户
-        if: ${{ !contains(steps.ver.outputs.version, '-') }}
+        # 在线更新允许指向预发布版本，版本号中的 -test/-beta/-rc 是明确标识。
         run: |
           python3 - <<'PY'
           import json, os
@@ -79,7 +78,7 @@ jobs:
           C: ${{ steps.ver.outputs.vercode }}
 
       - name: Commit update.json if changed
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(steps.ver.outputs.version, '-')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           if ! git diff --quiet update.json; then
             git config user.name 'github-actions[bot]'

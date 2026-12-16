@@ -36,7 +36,7 @@ class RuntimeTest(unittest.TestCase):
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         for name, cmd in {
-            'lsmod': f'test ! -f "{self.root}/loaded" || echo sidecar56',
+            'lsmod': f'test ! -f "{self.root}/loaded" || echo "sidecar56 24576 0"',
             'insmod': f'touch "{self.root}/loaded" "{self.proc}" "{self.port}"; echo 0 > "{self.enable}"',
             'rmmod': f'rm -f "{self.root}/loaded"',
             'sleep': 'exit 0', 'nohup': 'exit 0', 'getprop': 'echo 1', 'chcon': 'exit 0', 'chown': 'exit 0',
@@ -49,6 +49,94 @@ class RuntimeTest(unittest.TestCase):
     def run_script(self, name, *args):
         return subprocess.run(['sh', self.module / name, *args], text=True, capture_output=True, timeout=10,
                               env={**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}'})
+
+    def set_command(self, name, body):
+        path = self.bin / name
+        path.write_text(f'#!/bin/sh\n{body}\n')
+        path.chmod(0o755)
+
+    def set_kernel(self, release):
+        self.set_command('uname', f"echo '{release}'")
+
+    def set_insmod_success(self, record=True):
+        record_command = f'printf "%s\\n" "$1" > "{self.root}/insmod.args";' if record else ''
+        self.set_command(
+            'insmod',
+            f'{record_command} touch "{self.root}/loaded" "{self.proc}" "{self.port}"; '
+            f'echo 0 > "{self.enable}"',
+        )
+
+    def boot_log(self):
+        return (self.state / 'boot.log').read_text()
+
+    def test_kernel_release_suffix_selects_matching_module(self):
+        cases = [
+            ('6.1.157-android14-11-o-gdb34703cc893', 'sidecar56.ko'),
+            ('6.1.157-android14-11-o-gdb34703cc893-gf2a142d8d978-dirty', 'sidecar56.ko'),
+            ('6.1.141-android14-11-o-ltcdz5-v1.1-opt184-local', 'sidecar56-opt184.ko'),
+        ]
+        for release, expected in cases:
+            with self.subTest(release=release):
+                for path in [self.root / 'loaded', self.root / 'insmod.args', self.proc, self.port]:
+                    if path.is_file():
+                        path.unlink()
+                self.set_kernel(release)
+                self.set_insmod_success()
+                result = self.run_script('hdr_lut.sh', 'boot')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.root / 'insmod.args').read_text().strip(), str(self.module / expected))
+                self.assertEqual(self.enable.read_text().strip(), '1')
+                self.assertEqual(self.proc.read_bytes(), (MODULE / 'ghdr_lut.bin').read_bytes())
+                self.assertEqual(self.port.read_bytes(), (MODULE / 'ghdr_port.bin').read_bytes())
+                self.assertIn(f'kernel={release}', self.boot_log())
+                self.assertIn(f'loaded module={expected}', self.boot_log())
+
+    def test_unsupported_kernel_is_logged_without_loading(self):
+        releases = [
+            '6.1.158-android14-11-o-gdb34703cc893',
+            '6.1.157-android14-11-o-gdb34703cc8930',
+            '6.1.157-android14-11-o-gdb34703cc893_local',
+        ]
+        for release in releases:
+            with self.subTest(release=release):
+                marker = self.root / 'insmod.args'
+                if marker.exists():
+                    marker.unlink()
+                self.set_kernel(release)
+                self.set_insmod_success()
+                result = self.run_script('hdr_lut.sh', 'boot')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(marker.exists())
+                self.assertIn(f'Unsupported kernel: {release}', self.boot_log())
+
+    def test_missing_kernel_module_is_logged_without_loading(self):
+        self.set_kernel('6.1.157-android14-11-o-gdb34703cc893-gf2a142d8d978-dirty')
+        self.set_insmod_success()
+        (self.module / 'sidecar56.ko').unlink()
+        result = self.run_script('hdr_lut.sh', 'boot')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'insmod.args').exists())
+        self.assertIn('Kernel module is missing: sidecar56.ko', self.boot_log())
+
+    def test_insmod_error_is_logged_verbatim(self):
+        self.set_kernel('6.1.157-android14-11-o-gdb34703cc893-gf2a142d8d978-dirty')
+        self.set_command('insmod', "echo 'Invalid module format' >&2; exit 1")
+        result = self.run_script('hdr_lut.sh', 'boot')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Failed to load sidecar56.ko: Invalid module format', self.boot_log())
+        self.assertFalse((self.root / 'loaded').exists())
+
+    def test_lut_write_failure_is_logged_and_stays_disabled(self):
+        self.set_kernel('6.1.157-android14-11-o-gdb34703cc893-gf2a142d8d978-dirty')
+        self.set_command(
+            'insmod',
+            f'touch "{self.root}/loaded"; mkdir -p "{self.proc}" "{self.port}"; '
+            f'echo 0 > "{self.enable}"',
+        )
+        result = self.run_script('hdr_lut.sh', 'boot')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.enable.read_text().strip(), '0')
+        self.assertIn('Failed to write LUT:', self.boot_log())
 
     def test_unavailable_kernel_write_is_an_error(self):
         enable = self.root / 'sys/module/sidecar56/parameters/enable'
@@ -171,16 +259,17 @@ class RuntimeTest(unittest.TestCase):
         self.assertNotRegex(source[start:end], r'memcpy\(d,')
         self.assertIn('register_kretprobe(', source)
 
-    def test_update_channel_remains_stable(self):
+    def test_online_update_channel_labels_test_versions(self):
         props = dict(line.split('=',1) for line in (MODULE/'module.prop').read_text().splitlines())
         self.assertEqual(props['id'], 'hdrfix')
         self.assertGreater(int(props['versionCode']), 0)
         self.assertEqual(props['updateJson'], 'https://raw.githubusercontent.com/ltcdz5/gt5pro-hdr-fix/main/update.json')
-        stable = json.loads((ROOT / 'update.json').read_text())
-        self.assertNotIn('-', stable['version'])
+        online = json.loads((ROOT / 'update.json').read_text())
+        self.assertEqual(online['version'], props['version'])
+        self.assertEqual(online['versionCode'], int(props['versionCode']))
+        self.assertIn(online['version'], online['zipUrl'])
         if '-' in props['version']:
-            self.assertNotIn(props['version'], stable['zipUrl'])
-            self.assertGreater(int(props['versionCode']), stable['versionCode'])
+            self.assertIn('-test', online['version'])
 
 if __name__ == '__main__':
     unittest.main()
